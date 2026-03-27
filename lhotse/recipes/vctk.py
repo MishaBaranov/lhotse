@@ -136,7 +136,11 @@ def download_vctk(
     shutil.rmtree(part_dir, ignore_errors=True)
     opener = zipfile.ZipFile if archive_name.endswith(".zip") else tarfile.open
     with opener(archive_path) as archive:
-        archive.extractall(path=target_dir)
+        if archive_name.endswith(".zip"):
+            part_dir.mkdir(parents=True, exist_ok=True)
+            archive.extractall(path=part_dir)
+        else:
+            archive.extractall(path=target_dir)
     completed_detector.touch()
     return part_dir
 
