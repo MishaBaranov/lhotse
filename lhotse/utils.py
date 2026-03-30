@@ -8,7 +8,6 @@ import os
 import random
 import secrets
 import sys
-import urllib
 import uuid
 import warnings
 from contextlib import AbstractContextManager, contextmanager
@@ -37,8 +36,11 @@ from urllib.parse import urlparse, urlunparse
 
 import click
 import numpy as np
+import requests
 import torch
 from tqdm.auto import tqdm
+import logging
+log = logging.getLogger(__name__)
 
 Pathlike = Union[Path, str]
 T = TypeVar("T")
@@ -480,93 +482,88 @@ def resumable_download(
                 f"Removing existing file and downloading from scratch because force_download=True: {filename}"
             )
             os.unlink(filename)
-        file_size = os.path.getsize(filename)
-
-        if completed_file_size and file_size == completed_file_size:
-            return
+            file_exists = False
+            file_size = 0
+        else:
+            file_size = os.path.getsize(filename)
+            if completed_file_size and file_size == completed_file_size:
+                return
     else:
         file_size = 0
 
-    # Set the request headers to resume downloading
-    # Also set user-agent header to stop picky servers from complaining with 403
-    ua_headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_4) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/10.1 Safari/603.1.30",
-    }
-
-    headers = {
-        "Range": "bytes={}-".format(file_size),
-        **ua_headers,
-    }
-
+    # Build a requests.Session with common headers and optional SSL context
+    session = requests.Session()
+    session.headers["User-Agent"] = f"lhotse python-requests/{requests.__version__}"
     if additional_headers is not None:
-        headers.update(additional_headers)
+        session.headers.update(additional_headers)
 
-    # Create a request object with the URL and headers
-    req = urllib.request.Request(url, headers=headers)
+    if ssl_context is not None:
+        from requests.adapters import HTTPAdapter
 
-    # Open the file for writing in binary mode and seek to the end
-    # r+b is needed in order to allow seeking at the beginning of a file
-    # when downloading from scratch
-    mode = "r+b" if file_exists else "wb"
-    with open(filename, mode) as f:
+        class _SSLAdapter(HTTPAdapter):
+            def init_poolmanager(self, *a, **kw):
+                kw["ssl_context"] = ssl_context
+                return super().init_poolmanager(*a, **kw)
 
-        def _download(rq, size):
-            f.seek(size, 0)
+        session.mount("https://", _SSLAdapter())
+
+    def _download(extra_headers: dict, seek_pos: int):
+        mode = "r+b" if os.path.exists(filename) else "wb"
+        with open(filename, mode) as f:
+            f.seek(seek_pos, 0)
             # just in case some garbage was written to the file, truncate it
             f.truncate()
 
-            # Open the URL and read the contents in chunks
-            with urllib.request.urlopen(rq, context=ssl_context) as response:
-                chunk_size = 1024
-                total_size = int(response.headers.get("content-length", 0)) + size
-                with tqdm(
-                    total=total_size,
-                    initial=size,
-                    unit="B",
-                    unit_scale=True,
-                    desc=str(filename),
-                ) as pbar:
-                    while True:
-                        chunk = response.read(chunk_size)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        pbar.update(len(chunk))
+            log.info(f"Downloading {url}")
+            resp = session.get(url, headers=extra_headers, stream=True)
+            resp.raise_for_status()
 
-        try:
-            _download(req, file_size)
-        except urllib.error.HTTPError as e:
-            # "Request Range Not Satisfiable" means the requested range
-            # starts after the file ends OR that the server does not support range requests.
-            if e.code == 404 and missing_ok:
-                logging.warning(
-                    f"{url} does not exist (error 404). Skipping this file."
-                )
-                if Path(filename).is_file():
-                    os.remove(filename)
-            elif e.code == 416:
-                content_range = e.headers.get("Content-Range", None)
-                if content_range is None:
-                    # sometimes, the server actually supports range requests
-                    # but does not return the Content-Range header with 416 code
-                    # This is out of spec, but let us check twice for pragmatic reasons.
-                    head_req = urllib.request.Request(url, method="HEAD")
-                    head_res = urllib.request.urlopen(head_req)
-                    if head_res.headers.get("Accept-Ranges", "none") != "none":
-                        content_length = head_res.headers.get("Content-Length")
-                        content_range = f"bytes */{content_length}"
+            total_size = int(resp.headers.get("content-length", 0)) + seek_pos
+            with tqdm(
+                total=total_size,
+                initial=seek_pos,
+                unit="B",
+                unit_scale=True,
+                desc=str(filename),
+            ) as pbar:
+                for chunk in resp.iter_content(chunk_size=1024):
+                    f.write(chunk)
+                    pbar.update(len(chunk))
 
-                if content_range == f"bytes */{file_size}":
-                    # If the content-range returned by server also matches the file size,
-                    # then the file is already downloaded
-                    logging.info(f"File already downloaded: {filename}")
-                else:
-                    logging.info(
-                        "Server does not support range requests - attempting downloading from scratch"
-                    )
-                    _download(urllib.request.Request(url, headers=ua_headers), 0)
+    try:
+        _download({"Range": f"bytes={file_size}-"}, file_size)
+    except requests.HTTPError as e:
+        code = e.response.status_code
+        # "Request Range Not Satisfiable" means the requested range
+        # starts after the file ends OR that the server does not support range requests.
+        if code == 404 and missing_ok:
+            logging.warning(
+                f"{url} does not exist (error 404). Skipping this file."
+            )
+            if Path(filename).is_file():
+                os.remove(filename)
+        elif code == 416:
+            content_range = e.response.headers.get("Content-Range", None)
+            if content_range is None:
+                # sometimes, the server actually supports range requests
+                # but does not return the Content-Range header with 416 code
+                # This is out of spec, but let us check twice for pragmatic reasons.
+                head_res = session.head(url)
+                if head_res.headers.get("Accept-Ranges", "none") != "none":
+                    content_length = head_res.headers.get("Content-Length")
+                    content_range = f"bytes */{content_length}"
+
+            if content_range == f"bytes */{file_size}":
+                # If the content-range returned by server also matches the file size,
+                # then the file is already downloaded
+                logging.info(f"File already downloaded: {filename}")
             else:
-                raise e
+                logging.info(
+                    "Server does not support range requests - attempting downloading from scratch"
+                )
+                _download({}, 0)
+        else:
+            raise
 
 
 def _is_within_directory(directory: Path, target: Path):

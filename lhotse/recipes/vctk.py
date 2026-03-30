@@ -120,6 +120,9 @@ def download_vctk(
 
     if use_edinburgh_vctk_url:
         url = EDINBURGH_VCTK_URL
+        completed_size = 11747302977
+    else:
+        completed_size = None
 
     archive_name = url.split("/")[-1]
     archive_path = target_dir / archive_name
@@ -132,6 +135,7 @@ def download_vctk(
         url,
         filename=archive_path,
         force_download=force_download,
+        completed_file_size=completed_size,
     )
     shutil.rmtree(part_dir, ignore_errors=True)
     opener = zipfile.ZipFile if archive_name.endswith(".zip") else tarfile.open
